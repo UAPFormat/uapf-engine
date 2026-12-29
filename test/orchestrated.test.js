@@ -46,7 +46,7 @@ const BPMN = `<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" x
 <itemDefinition id="Item_price" structureRef="x:price"/><itemDefinition id="Item_rare" structureRef="x:rare"/><itemDefinition id="Item_answer" structureRef="x:answer"/><itemDefinition id="Item_good" structureRef="x:good"/><itemDefinition id="Item_copies" structureRef="x:copies"/>
 <process id="Purchase" isExecutable="true">
 <ioSpecification><dataInput id="in_price" itemSubjectRef="Item_price" name="price : number"/><dataInput id="in_rare" itemSubjectRef="Item_rare" name="rare : boolean"/><inputSet><dataInputRefs>in_price</dataInputRefs><dataInputRefs>in_rare</dataInputRefs></inputSet><outputSet/></ioSpecification>
-<laneSet id="Lanes"><lane id="L1" name="Librarian"><flowNodeRef>Start</flowNodeRef><flowNodeRef>Fork</flowNodeRef><flowNodeRef>Join</flowNodeRef><flowNodeRef>Good</flowNodeRef><flowNodeRef>Answered</flowNodeRef></lane></laneSet>
+<laneSet id="Lanes"><lane id="L1" name="Librarian"><flowNodeRef>Start</flowNodeRef><flowNodeRef>Fork</flowNodeRef><flowNodeRef>Join</flowNodeRef><flowNodeRef>Good</flowNodeRef><flowNodeRef>Answered</flowNodeRef></lane><lane id="L2" name="Shelves"><flowNodeRef>Who</flowNodeRef></lane></laneSet>
 <startEvent id="Start"/>
 <exclusiveGateway id="Again"/>
 <businessRuleTask id="Who" uapf:decision="readers"/>
@@ -194,6 +194,7 @@ const listen = (handler) => new Promise((ok) => {
   // ---- Data the host does not know at the start ----------------------------
   r = await begin({});
   check("the missing price is asked from a person", work.length === 1 && work[0].stepId === "Who" && work[0].payload.name === "Price" && work[0].payload.result.required.join() === "price", work);
+  check("a question in the lane of a system goes to a person", work[0].role === "role.librarian", work[0].role);
   id = work[0].id;
   work = [];
   await signal(r.sessionId, { taskInstanceId: id, result: { price: 50 } });

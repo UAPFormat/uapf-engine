@@ -419,9 +419,9 @@ export class RealExecutionEngine implements IExecutionEngine {
       return role;
     };
 
-    // Whoever works in the lane of the node. A lane of people chosen by a
-    // decision has no role of its own: then the one chosen, or else the first
-    // fixed role of the package.
+    // Whoever works in the lane of the node. A system cannot answer, and a lane
+    // of people chosen by a decision has no role of its own: then the one
+    // chosen, or else the first fixed role of the package.
     const askWhom = (node: BpmnNode, vars: Vars): string => {
       const nodes = [...proc.nodes.values()];
       const chosen = (t: Target): BpmnNode[] => {
@@ -430,7 +430,7 @@ export class RealExecutionEngine implements IExecutionEngine {
       };
       const targets = targetsOf(pkg.mappings);
       const lane = node.lane ? targets.find((t) => t.name === node.lane) : undefined;
-      if (lane && !chosen(lane).length) return lane.id;
+      if (lane?.type === "human_role" && !chosen(lane).length) return lane.id;
       if (node.lane && !lane) return node.lane;
       for (const n of lane ? chosen(lane) : []) {
         const role = !n.each && n.owner ? vars[n.owner] : undefined;
