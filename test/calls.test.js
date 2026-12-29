@@ -103,6 +103,7 @@ if (require.main === module) (async () => {
 
   let work = [];
   let count = 0;
+  let calledUrl;
   const host = await listen((q, r) => {
     let b = "";
     q.on("data", (d) => (b += d));
@@ -110,6 +111,7 @@ if (require.main === module) (async () => {
       r.setHeader("Content-Type", "application/json");
       if (q.url === "/uapf/host/audit") return r.end("{}");
       const j = JSON.parse(b);
+      calledUrl = q.url;
       work.push({ id: `task-${++count}`, stepId: j.stepId, note: j.guardrails && j.guardrails.note, ...j.input });
       r.end(JSON.stringify({ output: { taskInstanceId: `task-${count}` } }));
     });
@@ -234,6 +236,11 @@ if (require.main === module) (async () => {
   await refused("a capability that only a called package needs is checked at the start", /required capability: event\.emit/, "bad.caller", "Caller");
   pack("bad.endless", 4, simple("Endless", "Endless"));
   await refused("a process that calls itself without end", /more than 20 deep/, "bad.endless", "Endless");
+
+  pack("lib.own", 4, definitions(`<process id="Own"><startEvent id="S"/><serviceTask id="Count" uapf:capability="com.example.stock.count@1" xmlns:uapf="https://uapf.dev/spec"/><endEvent id="E"/>${flow("S", "Count")}${flow("Count", "E")}</process>`), { needs: "com.example.stock.count@1+" });
+  await start();
+  r = await begin("lib.own", "Own", {}, { hostManifest: { ...hostManifest, capabilities: [{ namespace: "com.example.stock", operation: "count", version: 1 }] } });
+  check("a capability in a namespace of one's own", r.state === "completed" && steps() === "Count" && calledUrl === "/uapf/host/capability/com.example.stock/count", [r, calledUrl]);
 
   // ---- Relative references of a workspace -----------------------------------
   const ws = path.join(dir, "ws");
