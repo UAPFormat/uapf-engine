@@ -24,7 +24,7 @@ interface Mapping {
   }>;
 }
 
-const CAPABILITY = /^[a-z][a-z0-9-]*\.[a-z][a-z0-9-]*@\d+\+?$/;
+const CAPABILITY = /^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*\.[a-z][a-z0-9-]*@\d+\+?$/;
 
 export function targetsOf(mapping: unknown): Target[] {
   const t = (mapping as Mapping | undefined)?.targets;

@@ -83,11 +83,12 @@ ${flow("Start", "Plan")}${flow("Plan", "Build")}${flow("Build", "TellCity")}${fl
 module.exports = { PLACE, SHELF, BRANCH, OPEN };
 
 const file = (id, d = process.env.PACKAGES_DIR) => path.join(d, `${id}.uapf`);
-function pack(id, level, bpmn, { includes = [], version = "1.2.0", needs = "task.assign@1+", guardrails, into } = {}) {
+function pack(id, level, bpmn, { includes = [], version = "1.2.0", needs = "task.assign@1+", guardrails, mapping, into } = {}) {
   const zip = new AdmZip();
   zip.addFile("uapf.yaml", Buffer.from(`kind: uapf.package\nid: ${id}\nname: ${id}\nlevel: ${level}\nversion: "${version}"\nrequires_capabilities: [${needs}]\nincludes: ${JSON.stringify(includes)}\n`));
   if (bpmn) zip.addFile("bpmn/main.bpmn", Buffer.from(bpmn));
   if (guardrails) zip.addFile("resources/guardrails.yaml", Buffer.from(`kind: uapf.guardrails\nnote: ${guardrails}\n`));
+  if (mapping) zip.addFile("resources/mappings.yaml", Buffer.from(JSON.stringify(mapping)));
   zip.writeZip(file(id, into));
 }
 const listen = (handler) => new Promise((ok) => {
@@ -103,6 +104,7 @@ if (require.main === module) (async () => {
 
   let work = [];
   let count = 0;
+  let calledUrl;
   const host = await listen((q, r) => {
     let b = "";
     q.on("data", (d) => (b += d));
@@ -110,6 +112,7 @@ if (require.main === module) (async () => {
       r.setHeader("Content-Type", "application/json");
       if (q.url === "/uapf/host/audit") return r.end("{}");
       const j = JSON.parse(b);
+      calledUrl = q.url;
       work.push({ id: `task-${++count}`, stepId: j.stepId, note: j.guardrails && j.guardrails.note, ...j.input });
       r.end(JSON.stringify({ output: { taskInstanceId: `task-${count}` } }));
     });
@@ -234,6 +237,11 @@ if (require.main === module) (async () => {
   await refused("a capability that only a called package needs is checked at the start", /required capability: event\.emit/, "bad.caller", "Caller");
   pack("bad.endless", 4, simple("Endless", "Endless"));
   await refused("a process that calls itself without end", /more than 20 deep/, "bad.endless", "Endless");
+
+  pack("lib.own", 4, definitions(`<process id="Own"><startEvent id="S"/><serviceTask id="Count" uapf:capability="com.example.stock.count@1" xmlns:uapf="https://uapf.dev/spec"/><serviceTask id="Again"/><endEvent id="E"/>${flow("S", "Count")}${flow("Count", "Again")}${flow("Again", "E")}</process>`), { needs: "com.example.stock.count@1+", mapping: { kind: "uapf.resources.mapping", targets: [{ id: "stock", type: "system_api", name: "Stock", capabilities: ["com.example.stock.count@1"] }], bindings: [{ source: { type: "bpmn.serviceTask", ref: "Again" }, targetId: "stock", requiredCapabilities: ["com.example.stock.count@1"] }] } });
+  await start();
+  r = await begin("lib.own", "Own", {}, { hostManifest: { ...hostManifest, capabilities: [{ namespace: "com.example.stock", operation: "count", version: 1 }] } });
+  check("a capability in a namespace of one's own", r.state === "completed" && steps() === "Count,Again" && calledUrl === "/uapf/host/capability/com.example.stock/count", [r, calledUrl]);
 
   // ---- Relative references of a workspace -----------------------------------
   const ws = path.join(dir, "ws");

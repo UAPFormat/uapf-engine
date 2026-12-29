@@ -8,8 +8,9 @@ export interface CapabilityRef {
 }
 
 export function parseCapabilityRef(ref: string): CapabilityRef {
-  // accepts "task.assign@1" or "task.assign@1+"
-  const m = ref.match(/^([a-z][a-z0-9-]*)\.([a-z][a-z0-9-]*)@(\d+)\+?$/);
+  // accepts "task.assign@1", "task.assign@1+" and namespaces of one's own,
+  // which start with a reversed domain name: "com.example.stock.count@1"
+  const m = ref.match(/^([a-z][a-z0-9-]*(?:\.[a-z0-9][a-z0-9-]*)*)\.([a-z][a-z0-9-]*)@(\d+)\+?$/);
   if (!m) throw new Error(`Invalid capability reference: ${ref}`);
   return { namespace: m[1], operation: m[2], version: parseInt(m[3], 10) };
 }
