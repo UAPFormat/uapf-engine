@@ -37,7 +37,7 @@ export class HostClient {
     }
 
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), this.opts.timeoutMs ?? 30000);
+    const timeout = setTimeout(() => controller.abort(), this.opts.timeoutMs ?? hostTimeout());
 
     try {
       const res = await fetch(url, {
@@ -63,6 +63,9 @@ export class HostClient {
         output: obj.output ?? obj,
         auditEvent: (obj.auditEvent as never) || undefined,
       };
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+      throw new Error(`${formatCapabilityRef(invocation.capability)} for ${invocation.stepId}: the host did not answer in time (UAPF_HOST_TIMEOUT_MS)`);
     } finally {
       clearTimeout(timeout);
     }
@@ -80,6 +83,12 @@ export class HostClient {
     }
     return res.json();
   }
+}
+
+/** How long a capability may take. Work done by a language model can need minutes. */
+function hostTimeout(): number {
+  const ms = Number(process.env.UAPF_HOST_TIMEOUT_MS);
+  return Number.isFinite(ms) && ms > 0 ? ms : 30000;
 }
 
 function formatCapabilityRef(c: CapabilityRef): string {

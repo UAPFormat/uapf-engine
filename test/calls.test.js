@@ -105,6 +105,7 @@ if (require.main === module) (async () => {
   let work = [];
   let count = 0;
   let calledUrl;
+  let slow = 0;
   const host = await listen((q, r) => {
     let b = "";
     q.on("data", (d) => (b += d));
@@ -114,7 +115,8 @@ if (require.main === module) (async () => {
       const j = JSON.parse(b);
       calledUrl = q.url;
       work.push({ id: `task-${++count}`, stepId: j.stepId, note: j.guardrails && j.guardrails.note, ...j.input });
-      r.end(JSON.stringify({ output: { taskInstanceId: `task-${count}` } }));
+      const answer = JSON.stringify({ output: { taskInstanceId: `task-${count}` } });
+      setTimeout(() => r.end(answer), slow);
     });
   });
   const hostManifest = { hostDid: "did:web:host", hostBaseUrl: host.url, profiles: ["uapf-ip-orchestrated"], capabilities: [{ namespace: "task", operation: "assign", version: 1 }] };
@@ -242,6 +244,13 @@ if (require.main === module) (async () => {
   await start();
   r = await begin("lib.own", "Own", {}, { hostManifest: { ...hostManifest, capabilities: [{ namespace: "com.example.stock", operation: "count", version: 1 }] } });
   check("a capability in a namespace of one's own", r.state === "completed" && steps() === "Count,Again" && calledUrl === "/uapf/host/capability/com.example.stock/count", [r, calledUrl]);
+
+  process.env.UAPF_HOST_TIMEOUT_MS = "80";
+  slow = 250;
+  r = await begin("lib.own", "Own", {}, { hostManifest: { ...hostManifest, capabilities: [{ namespace: "com.example.stock", operation: "count", version: 1 }] } });
+  check("a capability that takes too long is named", r.status === 400 && /com\.example\.stock\.count@1 for Count: the host did not answer in time/.test(r.error), r);
+  delete process.env.UAPF_HOST_TIMEOUT_MS;
+  slow = 0;
 
   // ---- Relative references of a workspace -----------------------------------
   const ws = path.join(dir, "ws");
