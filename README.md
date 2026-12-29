@@ -116,7 +116,7 @@ Errors are `application/problem+json`: 400 the result does not fit `payload.resu
 
 If a gateway or a decision needs process data that nobody has given yet, the engine asks for it the same way, with `stepId` of that gateway or decision.
 
-`UAPF_HOST_AUTH_TOKEN` is sent to the host as a bearer token.
+`UAPF_HOST_AUTH_TOKEN` is sent to the host as a bearer token. A capability has to answer within `UAPF_HOST_TIMEOUT_MS` (30000 if not set); raise it for work done by a language model.
 
 ## Calling other processes
 
