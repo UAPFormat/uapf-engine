@@ -4,6 +4,9 @@
 // Two rules keep such a process honest:
 // - a value that is not known is never read as "no": MissingData names it;
 // - an expression that gives neither true nor false is an error.
+//
+// An expression can ask whether a value is known: "x != null and x = 1". Then
+// it has an answer for the case that x is not known, and nobody is asked.
 
 import { evaluate, unaryTest } from "feelin";
 import type { DmnDecisionTable } from "./DmnTableEvaluator";
@@ -38,6 +41,19 @@ export function variablesOf(expr: string): string[] {
   return [...new Set(names)].filter((n) => !RESERVED.has(n));
 }
 
+const testsForNull = (expr: string, name: string): boolean =>
+  new RegExp(`(?<![\\p{L}\\p{N}_.])${name}\\s*!?=\\s*null\\b`, "u").test(noText(expr));
+
+/** The variables an expression needs and does not have. */
+function missingIn(expr: string, vars: Vars): string[] {
+  return variablesOf(expr).filter((n) => !known(vars[n]) && !testsForNull(expr, n));
+}
+
+/** For feelin a variable that is not there is not the same as null. */
+function withNulls(expr: string, vars: Vars): Record<string, any> {
+  return { ...Object.fromEntries(variablesOf(expr).map((n) => [n, null])), ...vars };
+}
+
 /** "a = 1 and b = 2" -> its parts; quotes, brackets and "between x and y" are respected. */
 function conjuncts(expr: string): string[] {
   if (/\bbetween\b|\bor\b(?![^(]*\))/.test(noText(expr))) return [expr];
@@ -67,9 +83,9 @@ function conjuncts(expr: string): string[] {
 
 /** Any FEEL expression; throws MissingData if it reads something not known. */
 export function expression(expr: string, vars: Vars): unknown {
-  const missing = variablesOf(expr).filter((n) => !known(vars[n]));
+  const missing = missingIn(expr, vars);
   if (missing.length) throw new MissingData(missing);
-  return value(evaluate(expr, vars as Record<string, any>));
+  return value(evaluate(expr, withNulls(expr, vars)));
 }
 
 /** True or false; throws MissingData if that depends on something not known. */
@@ -77,12 +93,12 @@ export function condition(expr: string | undefined, vars: Vars): boolean {
   if (expr === undefined || !expr.trim()) return true;
   let open: string | undefined;
   for (const part of conjuncts(expr.trim())) {
-    const missing = variablesOf(part).find((n) => !known(vars[n]));
+    const [missing] = missingIn(part, vars);
     if (missing) {
       open ??= missing;
       continue;
     }
-    const r = value(evaluate(part, vars as Record<string, any>));
+    const r = value(evaluate(part, withNulls(part, vars)));
     if (typeof r !== "boolean") {
       throw new Error(`The condition does not give true or false: ${part}`);
     }

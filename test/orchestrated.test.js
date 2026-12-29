@@ -234,6 +234,7 @@ const listen = (handler) => new Promise((ok) => {
   check("text is compared as text", condition('a = "x"', { a: "x" }) && !condition('a = "x"', { a: "y" }));
   check("not known is not 'no'", asks(() => condition('a != "x"', {})) === "? a");
   check("a known 'no' settles it", asks(() => condition('a = 1 and b = "x"', { a: 2 })) === false && asks(() => condition('a = 1 and b = "x"', { a: 1 })) === "? b");
+  check("an expression can ask whether a value is known", condition('a != null and a = "x"', {}) === false && condition('(a != null and a = "x") or (b = "y")', { b: "y" }) === true && condition("a = null", {}) === true && condition("a = null", { a: 1 }) === false && asks(() => condition('(a != null and a = "x") or (b = "y")', { a: "z" })) === "? b");
   check("neither true nor false is an error", /true or false/.test(asks(() => condition("a + 1", { a: 1 }))));
   const table = (hitPolicy, rules) => ({ decisionId: "d", decisionName: "d", hitPolicy, inputs: ["n", "k"].map((expression) => ({ id: "", expression })), outputs: [{ id: "o", name: "o" }], rules: rules.map(([a, b, o], i) => ({ id: `r${i}`, inputEntries: [{ text: a }, { text: b }], outputEntries: [{ text: o }] })) });
   check("a table needs only what its result depends on", asks(() => decide(table("FIRST", [["> 5", "-", '"a"'], ["-", '"x"', '"b"']]), { n: 9 }).output.o) === "a" && asks(() => decide(table("FIRST", [["> 5", "-", '"a"'], ["-", '"x"', '"b"']]), { n: 1 })) === "? k");
