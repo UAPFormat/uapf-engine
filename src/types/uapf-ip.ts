@@ -54,6 +54,37 @@ export interface SessionRecord {
   output?: unknown;
   errorMessage?: string;
   auditChain: AuditEvent[];
+  /** Present while state is "suspended": what the session waits for and where it goes on. */
+  suspension?: Suspension;
+}
+
+/** A work item given to the host with task.assign, or a catch event (then without taskInstanceId). */
+export interface OpenItem {
+  taskInstanceId?: string;
+  item?: unknown;                       // multi-instance: the list element this work item is for
+  result?: Record<string, unknown>;     // set once it is done
+}
+
+export interface Suspension {
+  waiting: Array<{ nodeId: string; missing?: string[]; open: OpenItem[] }>;
+  joins: Record<string, number>;
+  visits: Record<string, number>;
+  variables: Record<string, unknown>;
+}
+
+/**
+ * POST /uapf/sessions/{sessionId}/signal
+ *
+ * The REST binding names the endpoint and leaves its body open. A finished
+ * work item is reported with the input of task.complete@1; an event a catch
+ * event waits for is reported with the stepId of that event.
+ */
+export interface SignalRequest {
+  taskInstanceId?: string;
+  stepId?: string;
+  result?: Record<string, unknown>;
+  completedBy?: string;
+  completedAt?: string;
 }
 
 export interface StartSessionRequest {

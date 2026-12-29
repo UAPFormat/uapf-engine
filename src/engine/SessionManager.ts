@@ -18,7 +18,11 @@ import {
   AuditEvent,
   HostManifest,
   CapabilityRef,
+  Suspension,
 } from "../types/uapf-ip";
+
+/** Shared token for calls to the host, until calls carry verifiable credentials. */
+export const HOST_TOKEN = (): string | undefined => process.env.UAPF_HOST_AUTH_TOKEN || undefined;
 
 export class SessionManager {
   private readonly sessions = new Map<string, SessionRecord>();
@@ -146,6 +150,25 @@ export class SessionManager {
     }
   }
 
+  suspend(sessionId: string, at: Suspension): void {
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      s.state = "suspended";
+      s.suspension = at;
+      this.persist(sessionId);
+    }
+  }
+
+  /** Suspended -> active: whoever signals has taken the suspension over. */
+  wake(sessionId: string): void {
+    const s = this.sessions.get(sessionId);
+    if (s) {
+      s.state = "active";
+      s.suspension = undefined;
+      this.persist(sessionId);
+    }
+  }
+
   fail(sessionId: string, errorMessage: string): void {
     const s = this.sessions.get(sessionId);
     if (s) {
@@ -166,6 +189,7 @@ export class SessionManager {
     }
     s.state = "aborted";
     s.completedAt = new Date().toISOString();
+    s.suspension = undefined;
     s.errorMessage = reason ? `aborted: ${reason}` : "aborted by host";
     this.persist(sessionId);
     return true;
@@ -245,7 +269,10 @@ export class AuditEmitter {
         : event;
     void fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/cloudevents+json" },
+      headers: {
+        "Content-Type": "application/cloudevents+json",
+        ...(HOST_TOKEN() ? { Authorization: `Bearer ${HOST_TOKEN()}` } : {}),
+      },
       body: JSON.stringify(payload),
     }).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);

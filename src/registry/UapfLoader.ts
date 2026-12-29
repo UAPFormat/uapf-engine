@@ -19,6 +19,8 @@ export interface LoadedPackage {
   policies?: any;
   resources?: any;
   guardrails?: any;            // G7: parsed resources/guardrails.* if present
+  mappings?: any;              // parsed resources/mappings.*
+  schemas?: Record<string, any>; // JSON Schemas under resources/, by path in the package
   warnings: string[];
   sourceMode?: RegistryMode;
 }
@@ -32,6 +34,12 @@ const GUARDRAILS_FILES = [
   "resources/guardrails.yaml",
   "resources/guardrails.yml",
   "resources/guardrails.json",
+];
+
+const MAPPING_FILES = [
+  "resources/mappings.yaml",
+  "resources/mappings.yml",
+  "resources/mappings.json",
 ];
 
 function sanitizeEntryName(entryName: string): string {
@@ -222,6 +230,8 @@ export class UapfLoader {
     let policies: any = undefined;
     let resources: any = undefined;
     let guardrails: any = undefined; // G7
+    let mappings: any = undefined;
+    const schemas: Record<string, any> = {};
 
     for (const entry of entries) {
       if (entry.isDirectory) continue;
@@ -249,6 +259,26 @@ export class UapfLoader {
           warnings.push(
             `Failed to parse guardrails: ${(err as Error).message}`
           );
+        }
+        continue;
+      }
+
+      if (MAPPING_FILES.includes(posixLower)) {
+        try {
+          mappings = posixLower.endsWith(".json")
+            ? readJsonBuffer(entry.getData())
+            : readYamlBuffer(entry.getData());
+        } catch (err) {
+          warnings.push(`Failed to parse mappings: ${(err as Error).message}`);
+        }
+        continue;
+      }
+
+      if (posixLower.startsWith("resources/") && posixLower.endsWith(".schema.json")) {
+        try {
+          schemas[toPosix(safeRelPath)] = readJsonBuffer(entry.getData());
+        } catch (err) {
+          warnings.push(`Failed to parse ${rel}: ${(err as Error).message}`);
         }
         continue;
       }
@@ -325,6 +355,8 @@ export class UapfLoader {
       resources,
       policies,
       guardrails,
+      mappings,
+      schemas,
       warnings,
     };
   }

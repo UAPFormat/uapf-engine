@@ -1,6 +1,6 @@
 import { Router } from "express";
 import { IExecutionEngine } from "../engine/ExecutionEngine";
-import { RealExecutionEngine } from "../engine/RealExecutionEngine";
+import { RealExecutionEngine, SignalError } from "../engine/RealExecutionEngine";
 import { SessionManager } from "../engine/SessionManager";
 import { IUapfRegistry } from "../registry/IUapfRegistry";
 import packageJson from "../../package.json";
@@ -178,6 +178,30 @@ export function createRoutes(
       return;
     }
     res.json(session.auditChain);
+  });
+
+  // UAPF-IP v0.1 — a work item is done or an awaited event has happened.
+  // Body: the input of task.complete@1, or { stepId, result } for a catch event.
+  router.post("/uapf/sessions/:sessionId/signal", async (req, res) => {
+    if (!(engine instanceof RealExecutionEngine) || !sessions) {
+      res.status(501).json({ error: "session_surface_not_wired" });
+      return;
+    }
+    const { sessionId } = req.params;
+    try {
+      const { taskInstanceId, stepId, result, completedBy, completedAt } = req.body || {};
+      res.json(await engine.signal(sessionId, { taskInstanceId, stepId, result, completedBy, completedAt }));
+    } catch (err) {
+      const status = err instanceof SignalError ? err.status : 500;
+      const code = err instanceof SignalError ? err.code : "session-failed";
+      res.status(status).type("application/problem+json").json({
+        type: `https://uapf.dev/errors/${code}`,
+        title: code.replace(/-/g, " "),
+        status,
+        detail: err instanceof Error ? err.message : "signal failed",
+        "uapf:sessionId": sessionId,
+      });
+    }
   });
 
   // UAPF-IP v0.1 — abort a running session (G2)
