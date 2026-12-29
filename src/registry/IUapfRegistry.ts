@@ -24,6 +24,7 @@ export interface PackageSummary {
   requiredClaims?: string[];
   guardrails?: Record<string, unknown>;  // G7: package guardrails snapshot
   requiresCapabilities?: string[];       // manifest requires_capabilities
+  includes?: string[];                   // manifest includes: packages it is composed of
   mappings?: unknown;                    // resources/mappings.*
   schemas?: Record<string, Record<string, unknown>>; // JSON Schemas under resources/, by path
   source: { mode: RegistryMode; location: string };

@@ -18,6 +18,7 @@ import {
   ReferenceResolutionResult,
   extractReferences,
 } from "./ReferenceResolver";
+import { includesOf } from "./Includes";
 
 const RESOURCE_FILES = ["resources.json", "resources.yaml", "resources.yml"];
 
@@ -78,6 +79,7 @@ function summarize(pkg: LoadedPackage, mode: RegistryMode): PackageSummary {
     requiredClaims: manifest.policies?.requiredClaims || pkg.policies?.requiredClaims,
     guardrails: pkg.guardrails,
     requiresCapabilities: manifest.requires_capabilities,
+    includes: Array.isArray(manifest.includes) ? manifest.includes.map(String) : undefined,
     mappings: pkg.mappings,
     schemas: pkg.schemas,
     source: { mode, location: pkg.sourcePath },
@@ -235,12 +237,28 @@ export class WorkspaceRegistry implements IUapfRegistry {
       return {
         packageId: p.packageId,
         level,
-        references: extractReferences(p.manifest).map((r) =>
-          r.version ? `${r.packageId}@${r.version}` : r.packageId
-        ),
+        references: [
+          ...extractReferences(p.manifest).map((r) =>
+            r.version ? `${r.packageId}@${r.version}` : r.packageId
+          ),
+          ...this.includedIds(p),
+        ],
       };
     });
     return resolver.resolve(packageId);
+  }
+
+  // `includes` of the manifest; what cannot be resolved is reported as missing.
+  private includedIds(pkg: LoadedPackage): string[] {
+    const all = Array.from(this.packages.values()).map((x) => summarize(x, "workspace"));
+    const from = summarize(pkg, "workspace");
+    return (from.includes ?? []).map((raw) => {
+      try {
+        return includesOf({ ...from, includes: [raw] }, all)[0].packageId;
+      } catch {
+        return raw;
+      }
+    });
   }
 
   async resolveResources(req: ResolveResourcesRequest): Promise<ResourceBindingResult> {

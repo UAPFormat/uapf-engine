@@ -74,6 +74,7 @@ function summarize(pkg: LoadedPackage, mode: RegistryMode): PackageSummary {
     requiredClaims: manifest.policies?.requiredClaims || pkg.policies?.requiredClaims,
     guardrails: pkg.guardrails,  // G7
     requiresCapabilities: manifest.requires_capabilities,
+    includes: Array.isArray(manifest.includes) ? manifest.includes.map(String) : undefined,
     mappings: pkg.mappings,
     schemas: pkg.schemas,
     source: { mode, location: pkg.sourcePath },

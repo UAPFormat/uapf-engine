@@ -63,6 +63,8 @@ export interface OpenItem {
   taskInstanceId?: string;
   item?: unknown;                       // multi-instance: the list element this work item is for
   result?: Record<string, unknown>;     // set once it is done
+  /** The process a call activity runs; its suspension is there while it waits. */
+  call?: { packageId: string; processId: string; suspension?: Suspension };
 }
 
 export interface Suspension {
@@ -77,7 +79,9 @@ export interface Suspension {
  *
  * The REST binding names the endpoint and leaves its body open. A finished
  * work item is reported with the input of task.complete@1; an event a catch
- * event waits for is reported with the stepId of that event.
+ * event waits for is reported with the stepId of that event. In a called
+ * process the step is "CallActivity/Event", or just "Event" if only one
+ * event of that name is awaited.
  */
 export interface SignalRequest {
   taskInstanceId?: string;

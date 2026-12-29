@@ -7,6 +7,7 @@
 // - Inclusive gateways: fork on every true condition; the join waits for all that can still come
 // - Service tasks use the `uapf:capability` attribute or resources/mappings
 // - Intermediate catch events wait for a signal
+// - Call activities run another process, of this package or of one it includes
 // - Tokens that wait for the host are put aside; execution is resumed later
 // - Business rule tasks use the `uapf:decision` attribute (DMN decision id)
 // - User tasks are dispatched to an optional `onUserTask` handler
@@ -17,12 +18,12 @@
 // fork/join SEMANTICS are honoured via join-arrival counting. Loops are
 // permitted and bounded by a step budget.
 //
-// Not yet supported (deferred): subprocesses / call activities, boundary
-// events, event-based gateways, compensation.
+// Not yet supported (deferred): embedded subprocesses, boundary events,
+// event-based gateways, compensation.
 
 import { XMLParser } from "fast-xml-parser";
 import { evaluateCondition } from "./ConditionEvaluator";
-import { condition as feelCondition, MissingData } from "./Feel";
+import { condition as feelCondition, expression, MissingData } from "./Feel";
 import { DataItem, dataOf, itemSchemas, SchemaLookup } from "./DataContract";
 
 export type BpmnNodeType =
@@ -35,7 +36,15 @@ export type BpmnNodeType =
   | "exclusiveGateway"
   | "parallelGateway"
   | "inclusiveGateway"
-  | "intermediateCatchEvent";
+  | "intermediateCatchEvent"
+  | "callActivity";
+
+/** A data association: a value goes to `to`, taken from the data `from` or worked out by a FEEL expression. */
+export interface DataMove {
+  to: string;
+  from?: string;
+  expr?: string;
+}
 
 export interface BpmnNode {
   id: string;
@@ -51,6 +60,9 @@ export interface BpmnNode {
   outputs?: DataItem[]; // what it gives, from its ioSpecification
   owner?: string; // potentialOwner / resourceAssignmentExpression (FEEL): who does it
   each?: { list: string; item: string }; // multi-instance over a list of the process data
+  called?: string; // callActivity: calledElement, the id of a process
+  takes?: DataMove[]; // dataInputAssociation
+  gives?: DataMove[]; // dataOutputAssociation
   terminate?: boolean; // end event that ends the whole process
 }
 
@@ -70,12 +82,14 @@ export interface BpmnProcess {
   incoming: Map<string, string[]>; // node id -> incoming flow ids
   feel?: boolean; // declared by expressionLanguage or by the language of a condition
   inputs?: DataItem[]; // the process ioSpecification
+  outputs?: DataItem[]; // what it gives to a process that calls it
 }
 
 export interface StepHandler {
   onServiceTask(node: BpmnNode, vars: Record<string, unknown>): Promise<Record<string, unknown>>;
   onBusinessRuleTask(node: BpmnNode, vars: Record<string, unknown>): Promise<Record<string, unknown>>;
   onUserTask?(node: BpmnNode, vars: Record<string, unknown>): Promise<Record<string, unknown>>;
+  onCallActivity?(node: BpmnNode, vars: Record<string, unknown>): Promise<Record<string, unknown>>;
   onStep?(node: BpmnNode, vars: Record<string, unknown>): Promise<void>;
   /** A gateway or a decision needs data that is not known. Resolves to what the token then waits for. */
   onMissingData?(node: BpmnNode, names: string[], vars: Record<string, unknown>): Promise<unknown>;
@@ -161,6 +175,56 @@ function eachOf(it: Record<string, unknown>, id: string): BpmnNode["each"] {
   return { list, item: name(asList(loop["inputDataItem"])[0]) || `${list}_item` };
 }
 
+const plainName = (d: Record<string, unknown>) =>
+  String(d["@_name"] ?? d["@_id"] ?? "").split(/\s+:\s+/)[0].trim();
+
+// Data associations point at data by id; process data go by name.
+function dataNames(p: Record<string, unknown>, nodes: Array<Record<string, unknown>>): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const holder of [p, ...nodes]) {
+    for (const h of [holder, ...asList(holder["ioSpecification"])]) {
+      for (const kind of ["dataInput", "dataOutput", "property", "dataObject"]) {
+        for (const d of asList(h[kind])) out.set(String(d["@_id"]), plainName(d));
+      }
+    }
+    for (const loop of asList(holder["multiInstanceLoopCharacteristics"])) {
+      for (const d of asList(loop["inputDataItem"])) out.set(String(d["@_id"]), plainName(d));
+    }
+  }
+  for (const r of asList(p["dataObjectReference"])) {
+    out.set(String(r["@_id"]), out.get(String(r["@_dataObjectRef"])) ?? plainName(r));
+  }
+  return out;
+}
+
+function movesOf(associations: unknown, names: Map<string, string>, id: string): DataMove[] | undefined {
+  const name = (ref: unknown): string => {
+    const r = (extractText(ref) ?? "").trim();
+    const n = names.get(r);
+    if (!n) throw new Error(`A data association of ${id} refers to "${r}", which is not data of the process`);
+    return n;
+  };
+  const out = asList(associations).flatMap((a): DataMove[] => {
+    if (a["transformation"] !== undefined) throw new Error(`Data association of ${id}: transformation is not supported, use an assignment`);
+    const set = asList(a["assignment"]);
+    if (set.length) return set.map((s) => ({ to: name(s["to"]), expr: extractText(s["from"]) ?? "" }));
+    return [{ to: name(a["targetRef"]), from: name(asList(a["sourceRef"])[0]) }];
+  });
+  return out.length ? out : undefined;
+}
+
+export function moved(m: DataMove, vars: Record<string, unknown>): unknown {
+  return m.expr !== undefined ? expression(m.expr, vars) : vars[m.from as string];
+}
+
+/** Names of the data a node finds out. What a called process also takes was known before. */
+function foundBy(node: BpmnNode): string[] {
+  const names = (node.outputs ?? []).map((o) => o.name);
+  if (node.type !== "callActivity") return names;
+  const taken = new Set([...(node.inputs ?? []).map((i) => i.name), ...(node.takes ?? []).map((m) => m.from)]);
+  return names.map((n) => node.gives?.find((m) => m.from === n)?.to ?? n).filter((n) => !taken.has(n));
+}
+
 function extractText(v: unknown): string | undefined {
   if (v === undefined || v === null) return undefined;
   if (typeof v === "string") return v;
@@ -193,6 +257,7 @@ export class BpmnWalker {
           "parallelGateway",
           "inclusiveGateway",
           "intermediateCatchEvent",
+          "callActivity",
           "sequenceFlow",
         ].includes(name),
     });
@@ -228,7 +293,9 @@ export class BpmnWalker {
       ["parallelGateway", "parallelGateway"],
       ["inclusiveGateway", "inclusiveGateway"],
       ["intermediateCatchEvent", "intermediateCatchEvent"],
+      ["callActivity", "callActivity"],
     ];
+    const names = dataNames(p, nodeTypes.flatMap(([key]) => asList(p[key])));
 
     for (const [key, type] of nodeTypes) {
       const items = (p[key] as Record<string, unknown>[]) || [];
@@ -248,6 +315,9 @@ export class BpmnWalker {
           ...dataOf(it, types),
           owner: ownerOf(it),
           each: eachOf(it, id),
+          called: String(it["@_calledElement"] ?? "").replace(/^.*:/, "") || undefined,
+          takes: movesOf(it["dataInputAssociation"], names, id),
+          gives: movesOf(it["dataOutputAssociation"], names, id),
           terminate: "terminateEventDefinition" in it || undefined,
         });
       }
@@ -284,7 +354,7 @@ export class BpmnWalker {
       outgoing,
       incoming,
       feel,
-      inputs: dataOf(p, types).inputs,
+      ...dataOf(p, types),
     };
   }
 
@@ -332,7 +402,7 @@ export class BpmnWalker {
         trace.push({ nodeId: current.id, nodeName: current.name, type: current.type });
         visits[current.id] = (visits[current.id] ?? 0) + 1;
         // What a task finds out is found out anew each time the task is done.
-        if (visits[current.id] > 1) for (const o of current.outputs ?? []) delete variables[o.name];
+        if (visits[current.id] > 1) for (const name of foundBy(current)) delete variables[name];
         if (handler.onStep) await handler.onStep(current, variables);
       }
 
@@ -342,7 +412,8 @@ export class BpmnWalker {
           case "serviceTask":
           case "businessRuleTask":
           case "userTask":
-          case "intermediateCatchEvent": {
+          case "intermediateCatchEvent":
+          case "callActivity": {
             const out = await this.perform(current, variables, handler);
             if (WAIT in out) {
               waiting.push({ nodeId: current.id, details: (out as Record<symbol, unknown>)[WAIT] });
@@ -366,6 +437,8 @@ export class BpmnWalker {
             next = this.followInclusive(process, current, variables, joinArrivals);
             break;
           case "endEvent":
+            // How the process ended, for whoever called it.
+            for (const m of current.takes ?? []) variables[m.to] = moved(m, variables);
             if (current.terminate) {
               worklist.length = 0;
               waiting.length = 0;
@@ -399,6 +472,10 @@ export class BpmnWalker {
     if (node.type === "businessRuleTask") return (await handler.onBusinessRuleTask(node, vars)) ?? {};
     // A catch event waits for the host to signal it; nobody is given work.
     if (node.type === "intermediateCatchEvent") return waitFor({});
+    if (node.type === "callActivity") {
+      if (!handler.onCallActivity) throw new Error(`Call activity ${node.id} encountered but no handler configured`);
+      return (await handler.onCallActivity(node, vars)) ?? {};
+    }
     if (!handler.onUserTask) {
       throw new Error(`User task ${node.id} encountered but no userTask handler configured`);
     }

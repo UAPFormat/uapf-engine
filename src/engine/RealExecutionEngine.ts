@@ -20,7 +20,8 @@ import {
   EvaluateDecisionResult,
 } from "./ExecutionEngine";
 import { IUapfRegistry, PackageSummary } from "../registry/IUapfRegistry";
-import { BpmnWalker, BpmnNode, BpmnProcess, ResumeFrom, StepHandler, waitFor } from "./BpmnWalker";
+import { checkIncludes, includesOf } from "../registry/Includes";
+import { BpmnExecutionResult, BpmnWalker, BpmnNode, BpmnProcess, moved, ResumeFrom, StepHandler, waitFor } from "./BpmnWalker";
 import { DataItem, problems, schemaOf } from "./DataContract";
 import { decide, expression, known } from "./Feel";
 import { bindingOf, Target, targetsOf } from "./ResourceMapping";
@@ -35,6 +36,7 @@ import {
   OpenItem,
   SessionRecord,
   SignalRequest,
+  Suspension,
   parseCapabilityRef,
   formatCapabilityRef,
 } from "../types/uapf-ip";
@@ -51,6 +53,28 @@ export class SignalError extends Error {
     super(message);
   }
 }
+
+/** One running process: that of the session, or one called from it (then `inside` names the call activities). */
+interface Frame {
+  session: SessionRecord;
+  pkg: PackageSummary;
+  proc: BpmnProcess;
+  bound: CapabilityRef[];
+  guardrails?: Record<string, unknown>;
+  inside: string[];
+  emit: (type: string, stepId: string | undefined, data: Vars) => void;
+}
+
+interface Walked {
+  variables: Vars;
+  trace: BpmnExecutionResult["trace"];
+  suspension?: Suspension;
+}
+
+/** The way from the process of the session down to what a signal is about. */
+type Path = Array<{ entry: Suspension["waiting"][number]; open: OpenItem }>;
+
+const MAX_DEPTH = 20;
 
 const isTaskAssign = (c?: CapabilityRef) => c?.namespace === "task" && c.operation === "assign";
 
@@ -128,8 +152,21 @@ export class RealExecutionEngine implements IExecutionEngine {
     const pkg = await this.registry.getPackage(req.packageId);
     if (!pkg) throw new Error(`Unknown packageId: ${req.packageId}`);
 
-    // Resolve capability needs from package manifest
-    const needs = this.extractCapabilityNeeds(pkg as unknown as Record<string, unknown>);
+    // Everything that can go wrong with the composition goes wrong now, not
+    // half-way through a case.
+    let proc: BpmnProcess | undefined;
+    let called: PackageSummary[] = [];
+    let broken: unknown;
+    try {
+      checkIncludes(pkg, await this.registry.listPackages());
+      proc = await this.loadProcess(pkg, req.processId);
+      called = await this.packagesCalled(pkg, proc);
+    } catch (err) {
+      broken = err;
+    }
+
+    // Resolve capability needs from the manifests of the package and of those it calls
+    const needs = [pkg, ...called].flatMap((p) => this.extractCapabilityNeeds(p as unknown as Record<string, unknown>));
     const bindings = this.matchCapabilities(needs, req.hostManifest);
 
     // G7: resolve guardrails. The package ships them under resources/guardrails.*
@@ -173,16 +210,16 @@ export class RealExecutionEngine implements IExecutionEngine {
     this.sessions.setState(session.sessionId, "active");
 
     const vars = (req.input ?? {}) as Vars;
-    let proc: BpmnProcess;
-    try {
-      proc = await this.loadProcess(pkg, req.processId);
+    if (proc && !broken) {
       const wrong = problems(allData(proc), vars, false);
-      if (wrong.length) throw new Error(`Input: ${wrong.join("; ")}`);
-    } catch (err) {
-      this.sessions.fail(session.sessionId, err instanceof Error ? err.message : String(err));
-      throw err;
+      if (wrong.length) broken = new Error(`Input: ${wrong.join("; ")}`);
     }
-    return this.drive(session, pkg, proc, vars);
+    if (!proc || broken) {
+      this.sessions.fail(session.sessionId, broken instanceof Error ? broken.message : String(broken));
+      throw broken;
+    }
+    const frame = this.frameOf(session, pkg, proc);
+    return this.settle(frame, () => this.walk(frame, vars));
   }
 
   /** A work item is done, or an event a catch event waits for has happened. */
@@ -209,56 +246,53 @@ export class RealExecutionEngine implements IExecutionEngine {
     if (session.state !== "suspended" || !at) {
       throw new SignalError(409, "session-not-suspended", `Session is in state '${session.state}'`);
     }
-    const mine = (o: OpenItem, nodeId: string) =>
-      req.taskInstanceId !== undefined
-        ? o.taskInstanceId === req.taskInstanceId
-        : o.taskInstanceId === undefined && nodeId === req.stepId;
-    const entry = at.waiting.find((w) => w.open.some((o) => !o.result && mine(o, w.nodeId)));
-    const open = entry?.open.find((o) => !o.result && mine(o, entry.nodeId));
-    if (!entry || !open) {
-      throw new SignalError(404, "task-not-found", `The session does not wait for ${req.taskInstanceId ?? req.stepId ?? "this"}`);
-    }
+    const path = pathTo(at, req);
 
     const pkg = await this.registry.getPackage(session.packageId);
     if (!pkg) throw new SignalError(409, "package-not-available", `Unknown packageId: ${session.packageId}`);
     const proc = await this.loadProcess(pkg, session.processId);
+    const frame = this.frameOf(session, pkg, proc);
+    return this.settle(frame, () => this.advance(frame, at, path, req));
+  }
+
+  /** Takes the result of a signal to where it belongs, and goes on from there upwards as far as possible. */
+  private async advance(frame: Frame, at: Suspension, path: Path, req: SignalRequest): Promise<Walked & { still?: boolean }> {
+    const [{ entry, open }, ...deeper] = path;
+    const { proc } = frame;
     const node = proc.nodes.get(entry.nodeId);
     if (!node) throw new SignalError(409, "package-changed", `${entry.nodeId} is not in the process any more`);
 
-    const declared = allData(proc);
-    const wanted: DataItem[] = entry.missing
-      ? declared.filter((d) => entry.missing?.includes(d.name)).map((d) => ({ ...d, required: true }))
-      : node.outputs ?? [];
-    const result = req.result ?? {};
-    if (typeof result !== "object" || Array.isArray(result)) {
-      throw new SignalError(400, "invalid-result", "result has to be an object");
-    }
-    const wrong = problems(wanted, result, true);
-    if (wrong.length) throw new SignalError(400, "invalid-result", wrong.join("; "));
-    // In a process that declares its data a task gives what it declares and nothing else.
-    const accepted: Vars = declared.length
-      ? Object.fromEntries(wanted.filter((d) => known(result[d.name])).map((d) => [d.name, result[d.name]]))
-      : result;
-
-    open.result = accepted;
-    this.audit.emit({
-      sessionId,
-      packageId: pkg.packageId,
-      packageVersion: session.packageVersion,
-      stepId: entry.nodeId,
-      type: open.taskInstanceId === undefined ? "dev.uapf.event.received" : "dev.uapf.task.completed",
-      data: {
+    let still = true; // nothing has moved yet, only a result was noted
+    if (deeper.length && open.call?.suspension) {
+      const child = await this.frameCalled(frame, node, open.call);
+      const r = await this.advance(child, open.call.suspension, deeper, req);
+      Object.assign(open, this.afterCall(frame, node, child, r));
+      still = !!r.still;
+    } else {
+      const declared = allData(proc);
+      const wanted: DataItem[] = entry.missing
+        ? declared.filter((d) => entry.missing?.includes(d.name)).map((d) => ({ ...d, required: true }))
+        : node.outputs ?? [];
+      const result = req.result ?? {};
+      if (typeof result !== "object" || Array.isArray(result)) {
+        throw new SignalError(400, "invalid-result", "result has to be an object");
+      }
+      const wrong = problems(wanted, result, true);
+      if (wrong.length) throw new SignalError(400, "invalid-result", wrong.join("; "));
+      // In a process that declares its data a task gives what it declares and nothing else.
+      open.result = declared.length
+        ? Object.fromEntries(wanted.filter((d) => known(result[d.name])).map((d) => [d.name, result[d.name]]))
+        : result;
+      frame.emit(open.taskInstanceId === undefined ? "dev.uapf.event.received" : "dev.uapf.task.completed", entry.nodeId, {
         taskInstanceId: open.taskInstanceId,
         item: open.item,
         result,
         completedBy: req.completedBy,
         completedAt: req.completedAt,
-      },
-    });
-    if (entry.open.some((o) => !o.result)) {
-      this.sessions.suspend(sessionId, at);
-      return { sessionId, state: "suspended", output: at.variables };
+      });
     }
+    if (entry.open.some((o) => !o.result)) return { variables: at.variables, trace: [], suspension: at, still };
+
     const variables = { ...at.variables, ...agreed(entry.open.map((o) => o.result ?? {})) };
     const go: ResumeFrom["go"] = [{ nodeId: entry.nodeId, again: !!entry.missing }];
     const waiting = at.waiting.filter((w) => {
@@ -267,8 +301,8 @@ export class RealExecutionEngine implements IExecutionEngine {
       go.push({ nodeId: w.nodeId, again: true }); // it waited for the same data
       return false;
     });
-    this.sessions.wake(sessionId);
-    return this.drive(session, pkg, proc, variables, {
+    this.sessions.wake(frame.session.sessionId);
+    return this.walk(frame, variables, {
       state: {
         waiting: waiting.map((w) => ({ nodeId: w.nodeId, missing: w.missing, details: w.open })),
         joins: at.joins,
@@ -278,81 +312,171 @@ export class RealExecutionEngine implements IExecutionEngine {
     });
   }
 
+  // --- Processes that call processes -------------------------------------
+
+  private frameOf(session: SessionRecord, pkg: PackageSummary, proc: BpmnProcess, above?: Frame, nodeId?: string): Frame {
+    const inside = above && nodeId ? [...above.inside, nodeId] : [];
+    if (inside.length > MAX_DEPTH) throw new Error(`Processes call each other more than ${MAX_DEPTH} deep: ${inside.join(" -> ")}`);
+    return {
+      session,
+      pkg,
+      proc,
+      inside,
+      // Each package answers for its own needs and its own policy; one that
+      // brings no guardrails works under those of its caller.
+      bound: Object.values(this.matchCapabilities(this.extractCapabilityNeeds(pkg as unknown as Record<string, unknown>), session.hostManifest)),
+      guardrails: above ? pkg.guardrails ?? above.guardrails : session.guardrails,
+      emit: (type, stepId, data) =>
+        this.audit.emit({
+          sessionId: session.sessionId,
+          packageId: pkg.packageId,
+          packageVersion: above ? pkg.version : session.packageVersion,
+          stepId,
+          type,
+          data: inside.length ? { ...data, calledFrom: inside.join("/") } : data,
+        }),
+    };
+  }
+
+  /** The process a call activity names: in the package itself, else in one it includes. */
+  private async findCalled(pkg: PackageSummary, node: BpmnNode): Promise<{ pkg: PackageSummary; proc: BpmnProcess }> {
+    if (!node.called) throw new Error(`Call activity ${node.id} has no calledElement`);
+    const own = await this.processById(pkg, node.called);
+    if (own) return { pkg, proc: own };
+    const found: Array<{ pkg: PackageSummary; proc: BpmnProcess }> = [];
+    for (const p of includesOf(pkg, await this.registry.listPackages())) {
+      const proc = await this.processById(p, node.called);
+      if (proc) found.push({ pkg: p, proc });
+    }
+    if (found.length !== 1) {
+      throw new Error(
+        found.length
+          ? `Call activity ${node.id}: process ${node.called} is in several included packages (${found.map((f) => f.pkg.packageId).join(", ")})`
+          : `Call activity ${node.id}: process ${node.called} is neither in ${pkg.packageId} nor in a package it includes`
+      );
+    }
+    return found[0];
+  }
+
+  /** All packages whose processes can be called from here, directly or further down. */
+  private async packagesCalled(pkg: PackageSummary, proc: BpmnProcess, seen = new Map<string, PackageSummary>()): Promise<PackageSummary[]> {
+    for (const node of proc.nodes.values()) {
+      if (node.type !== "callActivity") continue;
+      const next = await this.findCalled(pkg, node);
+      const key = `${next.pkg.packageId} ${next.proc.id}`;
+      if (seen.has(key)) continue;
+      seen.set(key, next.pkg);
+      await this.packagesCalled(next.pkg, next.proc, seen);
+    }
+    return [...new Set(seen.values())];
+  }
+
+  private async frameCalled(frame: Frame, node: BpmnNode, call: NonNullable<OpenItem["call"]>): Promise<Frame> {
+    const pkg = await this.registry.getPackage(call.packageId);
+    const proc = pkg && (await this.processById(pkg, call.processId));
+    if (!pkg || !proc) throw new SignalError(409, "package-changed", `Process ${call.processId} of ${call.packageId} is not available any more`);
+    return this.frameOf(frame.session, pkg, proc, frame, node.id);
+  }
+
+  private async call(frame: Frame, node: BpmnNode, given: Vars[], items?: unknown[]): Promise<OpenItem[]> {
+    const { pkg, proc } = await this.findCalled(frame.pkg, node);
+    const child = this.frameOf(frame.session, pkg, proc, frame, node.id);
+    const out: OpenItem[] = [];
+    for (const [i, vars] of given.entries()) {
+      const wrong = problems(allData(proc), vars, false);
+      if (wrong.length) throw new Error(`${node.id} calls ${proc.id}: ${wrong.join("; ")}`);
+      const item = items ? { item: items[i] } : {};
+      frame.emit("dev.uapf.process.called", node.id, { packageId: pkg.packageId, packageVersion: pkg.version, processId: proc.id, input: vars, ...item });
+      out.push({ ...item, ...this.afterCall(frame, node, child, await this.walk(child, vars)) });
+    }
+    return out;
+  }
+
+  private afterCall(frame: Frame, node: BpmnNode, child: Frame, r: Walked): OpenItem {
+    const call = { packageId: child.pkg.packageId, processId: child.proc.id };
+    if (r.suspension) return { call: { ...call, suspension: r.suspension } };
+    const result = given(node, child.proc, r.variables);
+    frame.emit("dev.uapf.process.returned", node.id, { ...call, output: result });
+    return { call, result };
+  }
+
+  private async processById(pkg: PackageSummary, processId: string): Promise<BpmnProcess | undefined> {
+    for (const a of (pkg.artifacts ?? []).filter((x) => x.kind === "bpmn")) {
+      const doc = a.id && (await this.registry.getArtifact(pkg.packageId, "bpmn", a.id));
+      const found = doc && this.parse(pkg, doc.content).find((p) => p.id === processId);
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  private parse(pkg: PackageSummary, content: Buffer): BpmnProcess[] {
+    // Locations are relative to the BPMN file: "../resources/x.schema.json".
+    return this.walker.parseBpmnXml(content.toString("utf-8"), (location) => pkg.schemas?.[location.replace(/^(\.{1,2}\/)+/, "")]);
+  }
+
   /** processId: the name of the BPMN file or the id of the process inside it. */
   private async loadProcess(pkg: PackageSummary, processId: string): Promise<BpmnProcess> {
     const files = (pkg.artifacts ?? []).filter((a) => a.kind === "bpmn").map((a) => a.id);
     for (const id of [processId, ...files]) {
       const doc = id && (await this.registry.getArtifact(pkg.packageId, "bpmn", id));
       if (!doc) continue;
-      const processes = this.walker.parseBpmnXml(doc.content.toString("utf-8"), (location) =>
-        // Locations are relative to the BPMN file: "../resources/x.schema.json".
-        pkg.schemas?.[location.replace(/^(\.{1,2}\/)+/, "")]
-      );
+      const processes = this.parse(pkg, doc.content);
       const found = processes.find((p) => p.id === processId) ?? (id === processId ? processes[0] : undefined);
       if (found) return found;
     }
     throw new Error(`BPMN artifact for process ${processId} not found`);
   }
 
-  /** Walk until the process ends or everything waits for the host. */
-  private async drive(
-    session: SessionRecord,
-    pkg: PackageSummary,
-    proc: BpmnProcess,
-    vars: Vars,
-    resume?: ResumeFrom
-  ): Promise<StartSessionResponse> {
-    const { sessionId } = session;
-    const emit = (type: string, stepId: string | undefined, data: unknown) =>
-      this.audit.emit({
-        sessionId,
-        packageId: pkg.packageId,
-        packageVersion: session.packageVersion,
-        stepId,
-        type,
-        data,
-      });
+  /** Walk until the process ends or everything in it waits for the host. */
+  private async walk(frame: Frame, vars: Vars, resume?: ResumeFrom): Promise<Walked> {
+    const { variables, trace, suspended } = await this.walker.execute(frame.proc, vars, this.handlerFor(frame, resume), resume);
+    if (!suspended) return { variables, trace };
+    return {
+      variables,
+      trace,
+      suspension: {
+        waiting: suspended.waiting.map((w) => ({
+          nodeId: w.nodeId,
+          missing: w.missing,
+          open: Array.isArray(w.details) ? (w.details as OpenItem[]) : [{}],
+        })),
+        joins: suspended.joins,
+        visits: suspended.visits,
+        variables,
+      },
+    };
+  }
+
+  /** Runs the session as far as it goes and puts down how it stands. */
+  private async settle(frame: Frame, run: () => Promise<Walked & { still?: boolean }>): Promise<StartSessionResponse> {
+    const { sessionId } = frame.session;
     try {
-      const r = await this.walker.execute(proc, vars, this.handlerFor(session, pkg, proc, resume, emit), resume);
+      const r = await run();
       // The host may have aborted the session while a capability was running.
       if (this.sessions.get(sessionId)?.state === "aborted") return { sessionId, state: "aborted" };
-      if (r.suspended) {
-        this.sessions.suspend(sessionId, {
-          waiting: r.suspended.waiting.map((w) => ({
-            nodeId: w.nodeId,
-            missing: w.missing,
-            open: Array.isArray(w.details) ? (w.details as OpenItem[]) : [{}],
-          })),
-          joins: r.suspended.joins,
-          visits: r.suspended.visits,
-          variables: r.variables,
-        });
-        emit("dev.uapf.session.suspended", undefined, { waitingFor: r.suspended.waiting.map((w) => w.nodeId) });
+      if (r.suspension) {
+        this.sessions.suspend(sessionId, r.suspension);
+        if (!r.still) frame.emit("dev.uapf.session.suspended", undefined, { waitingFor: awaited(r.suspension).map((a) => a.name) });
         return { sessionId, state: "suspended", output: r.variables };
       }
       this.sessions.complete(sessionId, r.variables);
-      emit("dev.uapf.session.completed", undefined, { variables: r.variables, trace: r.trace });
+      frame.emit("dev.uapf.session.completed", undefined, { variables: r.variables, trace: r.trace });
       return { sessionId, state: "completed", output: r.variables };
     } catch (err) {
+      if (err instanceof SignalError) throw err; // refused; the session stays as it was
       const msg = err instanceof Error ? err.message : String(err);
       this.sessions.fail(sessionId, msg);
-      emit("dev.uapf.session.failed", undefined, { error: msg });
+      frame.emit("dev.uapf.session.failed", undefined, { error: msg });
       throw err;
     }
   }
 
-  private handlerFor(
-    session: SessionRecord,
-    pkg: PackageSummary,
-    proc: BpmnProcess,
-    resume: ResumeFrom | undefined,
-    emit: (type: string, stepId: string | undefined, data: unknown) => void
-  ): StepHandler {
+  private handlerFor(frame: Frame, resume: ResumeFrom | undefined): StepHandler {
+    const { session, pkg, proc, bound, guardrails, emit } = frame;
     const hostClient = new HostClient({
       hostBaseUrl: session.hostManifest.hostBaseUrl,
       authToken: HOST_TOKEN(),
     });
-    const bound = Object.values(session.capabilityBindings);
     const invoke = async (node: BpmnNode, capability: CapabilityRef, input: unknown) => {
       // "Runtimes MUST NOT request capability invocations outside the bound
       // capability set." A package that declares nothing is from before UAPF-IP.
@@ -369,7 +493,7 @@ export class RealExecutionEngine implements IExecutionEngine {
         stepId: node.id,
         capability,
         input,
-        guardrails: session.guardrails,
+        guardrails,
         schemaRef: node.schemaRef,
       });
     };
@@ -384,6 +508,7 @@ export class RealExecutionEngine implements IExecutionEngine {
       const { output } = await invoke(node, { namespace: "task", operation: "assign", version: 1 }, {
         role: to.role,
         payload: {
+          packageId: pkg.packageId,
           processId: proc.id,
           name: to.name ?? node.name,
           description: node.documentation,
@@ -391,7 +516,7 @@ export class RealExecutionEngine implements IExecutionEngine {
           data: vars,
           result: schemaOf(to.wanted), // JSON Schema of the result the signal has to bring
         },
-        ...(session.guardrails ? { guardrails: session.guardrails } : {}),
+        ...(guardrails ? { guardrails } : {}),
       });
       const { taskInstanceId, assignee } = (output ?? {}) as { taskInstanceId?: unknown; assignee?: unknown };
       if (typeof taskInstanceId !== "string" || !taskInstanceId) {
@@ -512,6 +637,19 @@ export class RealExecutionEngine implements IExecutionEngine {
         return merged(cap, output);
       },
 
+      onCallActivity: async (node, vars) => {
+        const { proc: called } = await this.findCalled(pkg, node);
+        let items: unknown[] | undefined;
+        if (node.each) {
+          const list = expression(node.each.list, vars);
+          if (!Array.isArray(list)) throw new Error(`${node.id}: ${node.each.list} is not a list`);
+          items = list;
+        }
+        const inputs = items ? items.map((i) => taken(node, called, { ...vars, [node.each!.item]: i })) : [taken(node, called, vars)];
+        const open = await this.call(frame, node, inputs, items);
+        return open.every((o) => o.result) ? agreed(open.map((o) => o.result ?? {})) : waitFor(open);
+      },
+
       // Data the host did not give at the start and no task has found out yet:
       // somebody is asked, and the gateway or decision is tried again.
       onMissingData: async (node, names, vars) => {
@@ -606,10 +744,67 @@ function agreed(results: Vars[]): Vars {
   return Object.fromEntries(Object.entries(results[0]).filter(([n]) => same(n)));
 }
 
+/** What a called process gets: by the data associations of the call activity, else data of the same name. */
+function taken(node: BpmnNode, called: BpmnProcess, vars: Vars): Vars {
+  if (!called.inputs?.length && !called.outputs?.length) return { ...vars }; // it declares nothing
+  const out: Vars = {};
+  for (const { name } of called.inputs ?? []) {
+    const m = node.takes?.find((x) => x.to === name);
+    const v = m ? moved(m, vars) : vars[name];
+    if (known(v)) out[name] = v;
+  }
+  return out;
+}
+
+/** What comes back: the outputs the called process declares, under the names the call activity gives them. */
+function given(node: BpmnNode, called: BpmnProcess, vars: Vars): Vars {
+  if (!called.inputs?.length && !called.outputs?.length) return { ...vars };
+  const out: Vars = {};
+  for (const { name } of called.outputs ?? []) {
+    if (node.outputs?.length && !node.outputs.some((o) => o.name === name)) continue;
+    const to = node.gives?.find((m) => m.from === name)?.to ?? name;
+    if (known(vars[name])) out[to] = vars[name];
+  }
+  for (const m of node.gives ?? []) if (m.expr !== undefined) out[m.to] = moved(m, vars);
+  return out;
+}
+
+/** What a session waits for, called processes included; "Call/Step" is a step of the process that Call runs. */
+function awaited(at: Suspension, above = "", path: Path = []): Array<{ name: string; nodeId: string; path: Path }> {
+  return at.waiting.flatMap((entry) =>
+    entry.open.flatMap((open, i) => {
+      if (open.result) return [];
+      const here = [...path, { entry, open }];
+      const name = above + entry.nodeId;
+      if (!open.call) return [{ name, nodeId: entry.nodeId, path: here }];
+      return open.call.suspension ? awaited(open.call.suspension, `${name}${"item" in open ? `[${i + 1}]` : ""}/`, here) : [];
+    })
+  );
+}
+
+function pathTo(at: Suspension, req: SignalRequest): Path {
+  const all = awaited(at);
+  if (req.taskInstanceId !== undefined) {
+    const found = all.find((a) => a.path[a.path.length - 1].open.taskInstanceId === req.taskInstanceId);
+    if (found) return found.path;
+  } else {
+    const events = all.filter((a) => a.path[a.path.length - 1].open.taskInstanceId === undefined);
+    const exact = events.find((a) => a.name === req.stepId);
+    if (exact) return exact.path;
+    const names = events.filter((a) => a.nodeId === req.stepId);
+    if (new Set(names.map((a) => a.name)).size > 1) {
+      throw new SignalError(409, "step-not-unique", `Say which one: ${names.map((a) => a.name).join(", ")}`);
+    }
+    if (names.length) return names[0].path;
+  }
+  throw new SignalError(404, "task-not-found", `The session does not wait for ${req.taskInstanceId ?? req.stepId ?? "this"}`);
+}
+
 /** Everything the process declares that somebody can find out: its inputs and what its tasks give. */
 function allData(proc: BpmnProcess): DataItem[] {
   const out = new Map<string, DataItem>();
   for (const n of proc.nodes.values()) {
+    if (n.type === "callActivity") continue; // the called process finds it out
     for (const o of n.outputs ?? []) if (n.type !== "businessRuleTask" || o.item) out.set(o.name, o);
   }
   for (const i of proc.inputs ?? []) out.set(i.name, i);

@@ -11,6 +11,7 @@ Reference execution engine for UAPF packages. Implements the v0.1 [UAPF Integrat
 - Process data from BPMN `ioSpecification`, typed by JSON Schemas in the package. Values of the wrong type are refused.
 - Tasks bound to roles and systems through `resources/mappings.yaml` or BPMN `potentialOwner`.
 - Minimal CMMN 1.1 case execution: stages, tasks, milestones, and entry-criterion sentries (planItemOnPart triggers + ifPart conditions). See `CmmnEngine` for the covered subset.
+- Processes that call processes: a BPMN `callActivity` runs a process of the same package or of a package listed in `includes` (`package:<id>@<range>` or a relative path), any number of levels down, in one session. See [Calling other processes](#calling-other-processes).
 - L0–L4 cross-package reference resolution: resolves and validates the package reference graph (level ordering, missing references, cycles) via `IUapfRegistry.resolveReferences`.
 - Session lifecycle (created, active, suspended, completed, failed, aborted) with durable, disk-backed persistence — sessions survive a restart; degrades to in-memory if no writable directory.
 - Capability matchmaking: validates host manifest against package needs at session start; fails fast if anything is missing.
@@ -21,7 +22,8 @@ Reference execution engine for UAPF packages. Implements the v0.1 [UAPF Integrat
 
 - CMMN execution covers a documented subset — no full plan-item lifecycle, exit criteria, repetition rules, event listeners or planning tables; and it is not yet wired to a case-session HTTP surface.
 - No DID-VC signing on requests yet — token-based auth placeholder. v0.2.
-- Boundary events (deadlines), call activities and sequential multi-instance tasks are not executed.
+- Boundary events (deadlines), embedded subprocesses and sequential multi-instance tasks are not executed.
+- The registry holds one version of each package. `includes` ranges are checked against it; versions are not chosen or downloaded, and `uapf-lock.yaml` is not read.
 - A session goes on with the package version that is installed when it is signalled; there is no snapshot of the package in the session yet.
 - If the host cannot be reached while a session is running, the session fails; there is no automatic retry.
 - Custom minimal BPMN walker, not full bpmn-engine. Production deployments can swap in via the `IExecutionEngine` interface.
@@ -115,6 +117,42 @@ Errors are `application/problem+json`: 400 the result does not fit `payload.resu
 If a gateway or a decision needs process data that nobody has given yet, the engine asks for it the same way, with `stepId` of that gateway or decision.
 
 `UAPF_HOST_AUTH_TOKEN` is sent to the host as a bearer token.
+
+## Calling other processes
+
+A higher-level package names lower ones in `includes` and calls their processes; it copies nothing from them.
+
+```yaml
+# uapf.yaml of the upper package
+level: 3
+includes:
+  - package:library.place@^1.0.0
+```
+
+```xml
+<callActivity id="FindPlace" calledElement="Place"/>
+```
+
+- `calledElement` is the id of a process. It is looked for in the package itself, then in the packages it includes directly; it has to be in exactly one of them.
+- The called process gets the data its `ioSpecification` declares as inputs, and gives back the outputs declared there. Data go by name; `dataInputAssociation` and `dataOutputAssociation` of the call activity rename them. A process that declares no data shares all of them.
+- A process can tell its caller how it ended: an end event assigns a value to an output of the process.
+
+```xml
+<endEvent id="TooSmall">
+  <dataInput id="TooSmall_in"/>
+  <dataInputAssociation>
+    <targetRef>Place_out_ending</targetRef>
+    <assignment><from>"Too small"</from><to>Place_out_ending</to></assignment>
+  </dataInputAssociation>
+  <inputSet><dataInputRefs>TooSmall_in</dataInputRefs></inputSet>
+</endEvent>
+```
+
+For the host nothing changes: it has one session, and signals it with the `taskInstanceId` as before. The payload of `task.assign` names the `packageId` and `processId` the task belongs to. An event awaited inside a called process is signalled with `"stepId": "FindPlace/Delivered"`, or just `"Delivered"` if no other event of that name is awaited; in a multi-instance call it is `"Shelves[2]/Delivered"`.
+
+Each package is matched with the capabilities it declares and works under its own guardrails; one that has none works under those of its caller. Audit events carry the package of the step, and `calledFrom` says where it was called from; `dev.uapf.process.called` and `dev.uapf.process.returned` mark the calls.
+
+`start-session` refuses a package whose `includes` cannot be resolved, go in a circle or point up the levels, and one that calls a process that is not there.
 
 ## Getting started
 
