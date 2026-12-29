@@ -8,8 +8,9 @@
 // (L0=0 ... L4=4), so a referring package's level must not exceed the
 // level of any package it references.
 //
-// A package declares its references in the manifest `references` field
-// (alias: `referencedPackages`). Each entry is either:
+// A package declares its references in the manifest `includes` field (see
+// Includes.ts) or, in older packages, in `references` (alias:
+// `referencedPackages`). Each entry is either:
 //   - a string:  "package://<id>@<version>", "<id>@<version>" or "<id>"
 //   - an object: { packageId | id, version? }
 //
@@ -63,6 +64,8 @@ export function parsePackageRef(raw: unknown): ParsedRef | null {
   let s = String(raw).trim();
   if (!s) return null;
   if (s.startsWith("package://")) s = s.slice("package://".length);
+  else if (s.startsWith("package:")) s = s.slice("package:".length);
+  if (/^\.{1,2}\//.test(s)) return { packageId: s }; // a relative path that led nowhere
   s = s.split("/")[0]; // drop any path after the id@version segment
   const at = s.indexOf("@");
   if (at >= 0) {

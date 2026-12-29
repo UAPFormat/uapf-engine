@@ -1,6 +1,6 @@
 {
   "name": "uapf-engine",
-  "version": "1.1.0",
+  "version": "1.3.0",
   "description": "Reference execution engine for UAPF packages (HTTP API)",
   "main": "index.js",
   "scripts": {
@@ -8,7 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/http/server.js",
     "lint": "eslint src --ext .ts",
-    "test": "npm run build && node test/gateways.test.js && node test/dmn.test.js && node test/usertask.test.js && node test/sessions.test.js && node test/references.test.js && node test/cmmn.test.js"
+    "test": "npm run build && node test/gateways.test.js && node test/dmn.test.js && node test/usertask.test.js && node test/sessions.test.js && node test/references.test.js && node test/cmmn.test.js && node test/orchestrated.test.js && node test/calls.test.js"
   },
   "keywords": [],
   "author": "",
@@ -23,9 +23,11 @@
     "dotenv": "^16.4.5",
     "express": "^4.19.2",
     "fast-xml-parser": "^4.5.6",
+    "feelin": "^8.10.0",
     "js-yaml": "^4.1.0",
     "multer": "^1.4.5-lts.1",
     "node-fetch": "^2.7.0",
+    "semver": "^7.8.6",
     "uuid": "^9.0.1"
   },
   "devDependencies": {
@@ -35,6 +37,7 @@
     "@types/multer": "^1.4.12",
     "@types/node": "^22.9.0",
     "@types/node-fetch": "^2.6.13",
+    "@types/semver": "^7.8.0",
     "@types/uuid": "^9.0.8",
     "@typescript-eslint/eslint-plugin": "^8.49.0",
     "@typescript-eslint/parser": "^8.49.0",
