@@ -82,6 +82,9 @@ export class RealExecutionEngine implements IExecutionEngine {
   private readonly walker = new BpmnWalker();
   private readonly dmn = new DmnTableEvaluator();
   private readonly turns = new Map<string, Promise<unknown>>();
+  /** BPMN already read; processes are never changed after that. */
+  private readonly parsed = new WeakMap<object, Map<string, BpmnProcess[]>>();
+  private readonly noSchemas: Record<string, Record<string, unknown>> = {};
 
   constructor(
     private readonly registry: IUapfRegistry,
@@ -410,8 +413,18 @@ export class RealExecutionEngine implements IExecutionEngine {
   }
 
   private parse(pkg: PackageSummary, content: Buffer): BpmnProcess[] {
-    // Locations are relative to the BPMN file: "../resources/x.schema.json".
-    return this.walker.parseBpmnXml(content.toString("utf-8"), (location) => pkg.schemas?.[location.replace(/^(\.{1,2}\/)+/, "")]);
+    // A loaded package keeps its schemas object; a reload brings a new one.
+    const schemas = pkg.schemas ?? this.noSchemas;
+    const read = this.parsed.get(schemas) ?? new Map<string, BpmnProcess[]>();
+    this.parsed.set(schemas, read);
+    const key = crypto.createHash("sha256").update(content).digest("hex");
+    let processes = read.get(key);
+    if (!processes) {
+      // Locations are relative to the BPMN file: "../resources/x.schema.json".
+      processes = this.walker.parseBpmnXml(content.toString("utf-8"), (location) => schemas[location.replace(/^(\.{1,2}\/)+/, "")]);
+      read.set(key, processes);
+    }
+    return processes;
   }
 
   /** processId: the name of the BPMN file or the id of the process inside it. */
